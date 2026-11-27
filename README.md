@@ -89,9 +89,13 @@
 
 API key authentication is optional on `127.0.0.1` and is mandatory for `0.0.0.0` or another non-loopback bind address. Keys are generated once, displayed once, and stored as SHA-256 hashes. Configure clients with `Authorization: Bearer <key>`.
 
+This TLS build (`1.9.0-rc.1-tls`) serves MCP over **HTTPS** by default on top of that: a self-signed certificate is generated on first start, so MCP traffic, API keys included, no longer crosses the network in plaintext. Non-loopback listen addresses require HTTPS. See “Remote access (HTTPS + API key)” below for client setup.
+
 ---
 
 ## 📦 Installation
+
+> **The TLS build (`1.9.0-rc.1-tls`) is not published to npm.** Methods 1 and 2 below install the upstream version without HTTPS; build it from source with method 3.
 
 ### Method 1: Tabby Plugin Manager (Easiest)
 
@@ -175,6 +179,8 @@ npm run build
 
 ## 🔌 Connecting AI Clients
 
+> **⚠️ The TLS build serves HTTPS by default.** Local clients switch `http://127.0.0.1:3001/mcp` to `https://127.0.0.1:3001/mcp` and trust the generated self-signed certificate: `export NODE_EXTRA_CA_CERTS=~/.tabby-mcp/certs/cert.pem`. Turning HTTPS off (Settings → MCP → HTTPS (TLS)) restores plaintext HTTP, but the server then only listens on `127.0.0.1`.
+
 ### Streamable HTTP Mode (Cursor / Windsurf / Cline)
 
 Add to `~/.cursor/mcp.json`:
@@ -184,11 +190,20 @@ Add to `~/.cursor/mcp.json`:
   "mcpServers": {
     "Tabby MCP": {
       "type": "streamable_http",
-      "url": "http://127.0.0.1:3001/mcp"
+      "url": "https://127.0.0.1:3001/mcp"
     }
   }
 }
 ```
+
+### Claude Code
+
+```bash
+export NODE_EXTRA_CA_CERTS=~/.tabby-mcp/certs/cert.pem
+claude mcp add --scope user --transport http tabby https://127.0.0.1:3001/mcp
+```
+
+Add `-H "Authorization: Bearer <key>"` when an API key is required.
 
 ### STDIO Mode (Claude Desktop / VS Code)
 
@@ -224,16 +239,60 @@ For clients that don't support SSE, use the STDIO bridge:
 }
 ```
 
-> **Note**: STDIO mode requires Node.js installed. The bridge script connects to the SSE server running in Tabby.
+> **Note**: STDIO mode requires Node.js installed. The bridge script connects to the SSE server running in Tabby and detects HTTP or HTTPS on its own (`--proto auto|http|https`). It accepts the self-signed certificate for a loopback host only; for other hosts, trust the certificate first with `NODE_EXTRA_CA_CERTS`.
 
 ### Endpoints
 
-| Endpoint | URL | Protocol |
+| Endpoint | URL (default) | Protocol |
 |----------|-----|----------|
-| Streamable HTTP | `http://127.0.0.1:3001/mcp` | 2025-03-26 (recommended) |
-| Legacy SSE | `http://127.0.0.1:3001/sse` | 2024-11-05 |
-| Health | `http://127.0.0.1:3001/health` | - |
-| Info | `http://127.0.0.1:3001/info` | - |
+| Streamable HTTP | `https://127.0.0.1:3001/mcp` | 2025-03-26 (recommended) |
+| Legacy SSE | `https://127.0.0.1:3001/sse` | 2024-11-05 |
+| Health | `https://127.0.0.1:3001/health` | - |
+| Info | `https://127.0.0.1:3001/info` | - |
+
+---
+
+## 🔒 Remote Access (HTTPS + API key)
+
+API key authentication is mandatory for non-loopback listen addresses, and the TLS build also requires HTTPS on them. Without it the API key and the JSON-RPC payload (the command sent to `exec_command` included) cross the LAN in plaintext, where they can be read off the wire; legitimate commands can even trigger an IDS "command injection" alert.
+
+**How it works**
+
+- **Certificate**: a self-signed certificate is generated on first start under `~/.tabby-mcp/certs/` (valid for 825 days; SANs cover `localhost`, the hostname, and every non-internal interface address). To use a certificate signed by your company CA instead, fill in *Certificate path* / *Private key path* under Settings → MCP → HTTPS (TLS), either both or neither. When the certificate cannot be used, the server refuses to start instead of falling back to plaintext. After this machine's address changes, click *Regenerate certificate* and hand the new certificate to the other machines again.
+- **API key**: create one under Settings → MCP → API key authentication. While listening on `0.0.0.0` or a specific IP, local and remote requests alike must carry it.
+- **Listen address**: with HTTPS off, the server refuses to bind a non-loopback address (`0.0.0.0` or a specific IP). Turn HTTPS on first.
+
+**Client setup (remote machine)**
+
+```bash
+# 1. Trust the self-signed certificate (copy ~/.tabby-mcp/certs/cert.pem from the Tabby host)
+export NODE_EXTRA_CA_CERTS=/path/to/cert.pem
+
+# 2. Register with an API key created in the settings page
+claude mcp add --scope user --transport http tabby https://192.168.1.10:3001/mcp \
+  -H "Authorization: Bearer <key>"
+```
+
+JSON-style client configuration:
+
+```json
+{
+  "mcpServers": {
+    "tabby": {
+      "type": "streamable_http",
+      "url": "https://192.168.1.10:3001/mcp",
+      "headers": { "Authorization": "Bearer <key>" }
+    }
+  }
+}
+```
+
+> Use the IP address in the URL. As in upstream, the Host and Origin checks still reject DNS names (other than `localhost`), so `https://<hostname>:3001` answers 403.
+
+**Upgrading from this fork's 1.7.0**
+
+- The single access token becomes a regular API key the first time the server starts (listed as “Imported token (fork 1.7.0)”), so clients already configured with it keep working; the plaintext `mcp.auth` token is removed from the config.
+- Local requests are no longer exempt by default: while listening on `0.0.0.0` or a specific IP, they must carry the key too.
 
 ---
 
@@ -322,6 +381,7 @@ For clients that don't support SSE, use the STDIO bridge:
 |---------|-------------|---------|
 | Port | MCP server port | 3001 |
 | Listen address | Bind address. `0.0.0.0` exposes every interface for WSL; DNS hostnames stay rejected | 127.0.0.1 |
+| HTTPS (TLS) | Encrypts MCP traffic with an auto-generated self-signed certificate. Required for non-loopback listen addresses | true |
 | API key authentication | Require `Authorization: Bearer <key>`. Always on for non-loopback binds | false |
 | Start on Boot | Auto-start server | true |
 | Pair Programming | Confirm commands, raw input, and sensitive SFTP operations | true |
@@ -420,6 +480,17 @@ This project builds upon the work of [tabby-mcp-server](https://github.com/thuan
 ---
 
 ## 📝 Changelog
+
+### 1.9.0-rc.1-tls (2026-11-26) — prerelease (fork, on top of v1.9.0-rc.1)
+
+> Adds the HTTPS transport on top of upstream v1.9.0-rc.1 and includes every change up to it.
+
+- **HTTPS (TLS) transport, on by default.** A self-signed certificate is generated on first start (`~/.tabby-mcp/certs`, valid for 825 days, SANs cover this machine's addresses), or supply your own certificate and key. When the certificate cannot be used, the server refuses to start instead of falling back to plaintext.
+- **Non-loopback listens require HTTPS.** With HTTPS off, listening on `0.0.0.0` or a specific IP is refused at start (`INSECURE_BIND_REFUSED`).
+- Port handover from a previous instance tries HTTPS and then HTTP, so it also succeeds when that instance was started before HTTPS was switched on or off.
+- The STDIO bridge detects HTTP or HTTPS on its own (`--proto auto|http|https`) and follows the server across a restart on the other scheme. It skips certificate verification for a loopback host only; other hosts are verified.
+- Upgrading from this fork's 1.7.0 turns the old plaintext access token into an API key.
+- Settings → MCP gains HTTPS (TLS): the switch, certificate and private key paths, certificate expiry, and certificate regeneration. The connection info and the copied client config follow the scheme in use.
 
 ### v1.9.0-rc.1 (2026-11-25) — prerelease
 

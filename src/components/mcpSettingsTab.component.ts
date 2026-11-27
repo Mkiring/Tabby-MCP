@@ -8,6 +8,7 @@ import { DialogService } from '../services/dialog.service';
 import { PluginUpdateService } from '../services/pluginUpdate.service';
 import { SFTPToolCategory } from '../tools/sftp';
 import { PLUGIN_VERSION } from '../version';
+import * as mcpTls from '../services/mcpTls.service';
 import {
   ExecRule, LINE_ENDINGS, RULE_MODES, TEMPLATE_ESCAPES, compilePromptPattern, validateTemplate
 } from '../tools/execDrivers';
@@ -76,6 +77,33 @@ import {
                placeholder="127.0.0.1" (change)="saveConfig()">
         <small class="form-text text-muted">{{ t('mcp.config.bindAddress.desc') }}</small>
         <small class="form-text text-warning" *ngIf="isWideBind()">{{ t('mcp.config.bindAddress.warn') }}</small>
+      </div>
+      <div class="form-group">
+        <label>{{ t('mcp.tls.title') }}</label>
+        <div class="checkbox">
+          <label>
+            <input type="checkbox" [(ngModel)]="config.store.mcp.tls.enabled" (change)="saveConfig()">
+            {{ t('mcp.tls.enable') }}
+          </label>
+        </div>
+        <small class="form-text text-muted">{{ t('mcp.tls.enable.desc') }}</small>
+        <small class="form-text text-danger" *ngIf="isWideBind() && !config.store.mcp.tls.enabled">{{ t('mcp.tls.requiredForWideBind') }}</small>
+        <div class="mt-2" *ngIf="config.store.mcp.tls.enabled">
+          <label>{{ t('mcp.tls.certPath') }}</label>
+          <input type="text" class="form-control" [(ngModel)]="config.store.mcp.tls.certPath"
+                 placeholder="/path/to/cert.pem" (change)="saveConfig()">
+          <label class="mt-2">{{ t('mcp.tls.keyPath') }}</label>
+          <input type="text" class="form-control" [(ngModel)]="config.store.mcp.tls.keyPath"
+                 placeholder="/path/to/key.pem" (change)="saveConfig()">
+          <small class="form-text text-muted">{{ t('mcp.tls.certPaths.desc') }}</small>
+          <small class="form-text text-danger" *ngIf="customCertIncomplete()">{{ t('mcp.tls.certPaths.incomplete') }}</small>
+          <small class="form-text text-muted" *ngIf="tlsInfo">
+            {{ t('mcp.tls.expires') }}: {{ tlsInfo.notAfter || '-' }} ({{ tlsInfo.certPath }})
+          </small>
+          <div class="mt-2">
+            <button class="btn btn-sm btn-outline-secondary" (click)="regenerateCertificate()">{{ t('mcp.tls.regenerate') }}</button>
+          </div>
+        </div>
       </div>
       <div class="form-group">
         <label>{{ t('mcp.auth.title') }}</label>
@@ -889,6 +917,7 @@ export class McpSettingsTabComponent implements OnInit, OnDestroy {
   private lastSftpEnabled = true;
   private lastPort = 3001;
   private lastBindAddress = '127.0.0.1';
+  private lastTlsSettings = '';
   execRules: ExecRule[] = [];
   readonly ruleModes = RULE_MODES;
   readonly lineEndings = LINE_ENDINGS;
@@ -978,6 +1007,9 @@ export class McpSettingsTabComponent implements OnInit, OnDestroy {
     if (!this.config.store.mcp.authentication) {
       this.config.store.mcp.authentication = { enabled: false, apiKeys: [] };
     }
+    if (!this.config.store.mcp.tls) {
+      this.config.store.mcp.tls = { enabled: true, certPath: '', keyPath: '' };
+    }
     const storedRules = this.config.store.mcp.execRules;
     this.execRules = Array.isArray(storedRules) ? storedRules.map((rule: ExecRule) => ({ ...rule })) : [];
     // Ensure new fields exist on existing config
@@ -998,6 +1030,7 @@ export class McpSettingsTabComponent implements OnInit, OnDestroy {
     this.lastSftpEnabled = this.config.store.mcp.sftp.enabled !== false;
     this.lastPort = this.config.store.mcp.port || 3001;
     this.lastBindAddress = this.config.store.mcp.bindAddress;
+    this.lastTlsSettings = this.tlsSettings();
     void this.checkForUpdate();
   }
 
@@ -1079,6 +1112,41 @@ export class McpSettingsTabComponent implements OnInit, OnDestroy {
   isWideBind(): boolean {
     const bindAddress = this.config.store.mcp?.bindAddress || '127.0.0.1';
     return bindAddress !== '127.0.0.1';
+  }
+
+  get tlsInfo(): mcpTls.TlsCertificateInfo | undefined {
+    return this.mcpService.getTlsCertificateInfo();
+  }
+
+  /** True while exactly one of the two custom certificate paths is filled in */
+  customCertIncomplete(): boolean {
+    return mcpTls.customCertificateProblem(this.config.store.mcp?.tls) !== null;
+  }
+
+  /** Identity of the HTTPS settings; any change needs a server restart */
+  private tlsSettings(): string {
+    const tls = this.config.store.mcp?.tls;
+    return JSON.stringify([tls?.enabled === true, tls?.certPath || '', tls?.keyPath || '']);
+  }
+
+  /** A half-entered custom certificate could not be loaded, so the server must not restart yet */
+  private isTlsConfigUsable(): boolean {
+    const tls = this.config.store.mcp?.tls;
+    return !mcpTls.isTlsEnabled(tls) || mcpTls.customCertificateProblem(tls) === null;
+  }
+
+  async regenerateCertificate(): Promise<void> {
+    const confirmed = await this.dialogService.showOperationConfirmation(
+      this.t('mcp.tls.regenerate'),
+      'MCP',
+      this.t('mcp.tls.regenerate.confirm')
+    );
+    if (!confirmed) {
+      return;
+    }
+    await this.mcpService.regenerateCertificate();
+    this.saveMessage = this.t('mcp.tls.regenerated');
+    setTimeout(() => { this.saveMessage = ''; }, 5000);
   }
 
   async checkForUpdate(): Promise<void> {
@@ -1214,9 +1282,12 @@ export class McpSettingsTabComponent implements OnInit, OnDestroy {
     this.config.store.mcp.bindAddress = this.mcpService.getBindAddress();
     const environmentDetectionEnabled = this.config.store.mcp?.environmentDetection?.enabled === true;
     const sftpEnabled = this.config.store.mcp?.sftp?.enabled !== false;
+    const tlsSettings = this.tlsSettings();
+    const tlsChanged = tlsSettings !== this.lastTlsSettings;
     const endpointChanged =
       (this.config.store.mcp.port || 3001) !== this.lastPort ||
-      (this.config.store.mcp.bindAddress || '127.0.0.1') !== this.lastBindAddress;
+      (this.config.store.mcp.bindAddress || '127.0.0.1') !== this.lastBindAddress ||
+      (tlsChanged && this.isTlsConfigUsable());
     const toolVisibilityChanged =
       environmentDetectionEnabled !== this.lastEnvironmentDetectionEnabled ||
       sftpEnabled !== this.lastSftpEnabled;
@@ -1226,13 +1297,17 @@ export class McpSettingsTabComponent implements OnInit, OnDestroy {
     this.lastSftpEnabled = sftpEnabled;
     this.lastPort = this.config.store.mcp.port || 3001;
     this.lastBindAddress = this.config.store.mcp.bindAddress || '127.0.0.1';
+    this.lastTlsSettings = tlsSettings;
 
     if ((toolVisibilityChanged || endpointChanged) && this.isRunning) {
       // Non-blocking dialog: native confirm() breaks keyboard/IME focus (Issue #7)
+      const confirmMessage = toolVisibilityChanged ? 'mcp.tools.restart.confirm'
+        : tlsChanged ? 'mcp.tls.restart.confirm'
+        : 'mcp.config.restart.confirm';
       const shouldRestart = await this.dialogService.showOperationConfirmation(
         this.t('mcp.server.restart'),
         'MCP',
-        this.t(toolVisibilityChanged ? 'mcp.tools.restart.confirm' : 'mcp.config.restart.confirm')
+        this.t(confirmMessage)
       );
       if (shouldRestart) {
         await this.restartServer();
@@ -1316,12 +1391,15 @@ export class McpSettingsTabComponent implements OnInit, OnDestroy {
     this.newApiKeySecret = '';
   }
 
-  getMcpUrl(): string { return `http://${this.mcpService.getAdvertisedHost()}:${this.config.store.mcp?.port || 3001}/mcp`; }
+  private serverUrl(endpoint: string): string {
+    return `${this.mcpService.getUrlScheme()}://${this.mcpService.getAdvertisedHost()}:${this.config.store.mcp?.port || 3001}/${endpoint}`;
+  }
+  getMcpUrl(): string { return this.serverUrl('mcp'); }
   isAuthenticationRequired(): boolean {
     return this.isWideBind() || this.config.store.mcp?.authentication?.enabled === true;
   }
-  getSseUrl(): string { return `http://${this.mcpService.getAdvertisedHost()}:${this.config.store.mcp?.port || 3001}/sse`; }
-  getHealthUrl(): string { return `http://${this.mcpService.getAdvertisedHost()}:${this.config.store.mcp?.port || 3001}/health`; }
+  getSseUrl(): string { return this.serverUrl('sse'); }
+  getHealthUrl(): string { return this.serverUrl('health'); }
   async copyText(value: string): Promise<void> { if (value) await navigator.clipboard.writeText(value); }
 
   // ============== Connection Monitor ==============

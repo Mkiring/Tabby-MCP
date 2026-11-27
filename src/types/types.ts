@@ -110,6 +110,12 @@ export interface McpConfig {
         useEnhancedHeuristics: boolean;
         mode: 'heuristic' | 'active';
     };
+    /** HTTPS transport. Non-loopback listen addresses are refused while it is disabled */
+    tls: {
+        enabled: boolean;
+        certPath: string;
+        keyPath: string;
+    };
     authentication: {
         enabled: boolean;
         apiKeys: McpApiKey[];

@@ -52,6 +52,26 @@ function testLegacySseParsedBody() {
     assert.match(source, /this\.checkOrigin\(req,\s*res\)/, 'MCP endpoints must validate Origin');
 }
 
+function testTransportSecurity() {
+    const source = read('src/services/mcpService.ts');
+    assert.match(source, /bindAddress !== '127\.0\.0\.1' && !tlsEnabled/, 'Non-loopback binds must be refused without TLS');
+    assert.match(source, /INSECURE_BIND_REFUSED/, 'The insecure bind refusal must carry a stable error code');
+    assert.match(
+        source,
+        /https\.createServer\(\{ key: tlsMaterial\.key, cert: tlsMaterial\.cert \}/,
+        'TLS must wrap the Express app in an HTTPS server'
+    );
+    assert.match(read('src/services/mcpConfigProvider.ts'), /tls:\s*\{[\s\S]*enabled:\s*true/, 'TLS must default to enabled');
+
+    const tls = read('src/services/mcpTls.service.ts');
+    assert.match(tls, /subjectAltName/, 'Auto-generated certificates must include subjectAltName entries');
+    assert.equal(/http\.createServer/.test(tls), false, 'Loading TLS material must never create a plaintext server');
+
+    const bridge = read('scripts/stdio-bridge.js');
+    assert.match(bridge, /detectProto/, 'STDIO bridge must auto-detect http vs https');
+    assert.match(bridge, /rejectUnauthorized = false/, 'STDIO bridge must accept the self-signed certificate on loopback');
+}
+
 function testTransportAndLifecycleGuards() {
     const source = read('src/services/mcpService.ts');
     assert.match(
@@ -185,6 +205,7 @@ const tests = [
     ['tool count', testToolCount],
     ['non-blocking dialogs', testNoBlockingBrowserDialogs],
     ['legacy SSE parsed body', testLegacySseParsedBody],
+    ['transport security', testTransportSecurity],
     ['transport and lifecycle guards', testTransportAndLifecycleGuards],
     ['approval and cancellation guards', testApprovalAndCancellationGuards],
     ['authentication and dialog dismissal', testAuthenticationAndDialogDismissal],

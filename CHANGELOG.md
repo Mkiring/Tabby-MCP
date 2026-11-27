@@ -2,6 +2,28 @@
 
 All notable changes to Tabby-MCP will be documented in this file.
 
+## [1.9.0-rc.1-tls] - 2026-11-26
+
+> ⚠️ **Prerelease of the TLS fork, built on top of upstream v1.9.0-rc.1.** Adds the HTTPS transport to everything below. Covered by typecheck, the smoke and TLS behavioral checks, and a production build. An earlier local build ran in a real Tabby session, where the HTTPS listener on a non-loopback bind and API key authentication worked. It also showed that the fork 1.7.0 token import was skipped: Tabby exposes `config.store` through a proxy that only knows the keys a plugin declares as defaults, so the import now reads the raw store underneath. That fix is verified against Tabby's `ConfigService` outside Tabby, not yet in a live session.
+
+### ✨ Added
+- **HTTPS (TLS) transport, on by default**: the MCP server wraps its Express app in `https.createServer`. A self-signed certificate is generated on first start under `~/.tabby-mcp/certs` (valid for 825 days; SANs cover `localhost`, the hostname, and every non-internal interface address), persisted owner-readable only. Custom certificate and private key paths take precedence; both must be set. The private key is created with mode `0600` from the first write.
+- Settings → MCP → HTTPS (TLS): the switch, certificate and private key paths, the certificate's expiry, and *Regenerate certificate* (replaces the auto-generated certificate and restarts the server). Connection info and the copied client config use the scheme in use.
+- STDIO bridge: `--proto auto|http|https`. `auto` (the default) asks `/health` over HTTPS, then HTTP, and asks again whenever the connection ends, so the bridge follows a server that restarts on the other scheme.
+- `scripts/tls-test.js`, run by `npm test`: 13 behavioral checks over certificate handling, the start gate, an MCP session over the HTTPS listener with API key authentication, stale-instance handover, and the bridge.
+
+### 🔒 Security
+- **Non-loopback listen addresses require HTTPS.** With HTTPS off, `0.0.0.0` or a specific IP is refused before anything binds (`INSECURE_BIND_REFUSED`); the API key that non-loopback binds already require would otherwise cross the network in plaintext.
+- **No silent fallback.** An unreadable or malformed certificate fails the start (`TLS_ENABLED_BUT_CERT_UNREADABLE`), and so does exactly one of the two custom paths (`TLS_CERT_PATHS_INCOMPLETE`); neither falls back to the auto-generated certificate or to plaintext.
+- The STDIO bridge skips certificate verification for a loopback host only. Other hosts verify normally (trust the certificate with `NODE_EXTRA_CA_CERTS`).
+
+### 🐛 Fixed
+- Port handover probes both schemes, the configured one first: a previous instance that was started before HTTPS was switched on or off is found and asked to release the port.
+
+### 🧰 Changed
+- Fork 1.7.0 upgrade: the single plaintext Bearer token under `mcp.auth` becomes a regular API key the first time the server starts, and the plaintext copy is removed. Its loopback exemption does not carry over: upstream requires the key for every request while bound to a non-loopback address.
+- Host and Origin validation stay as upstream: DNS names are rejected, so remote clients use the IP address.
+
 ## [1.9.0-rc.1] - 2026-11-25
 
 > ⚠️ **Prerelease.** Published to GitHub only, not to npm. PowerShell, cmd.exe, OSC 133 and RouterOS paths are covered by unit tests but not yet verified on real Windows or RouterOS systems.

@@ -57,6 +57,12 @@ export class McpConfigProvider extends ConfigProvider {
                 useEnhancedHeuristics: true, // Normalize ANSI/control sequences and scan recent prompt lines
                 mode: 'heuristic'            // heuristic = passive buffer analysis, active = add low-risk probing for shell sessions
             },
+            // HTTPS transport (on by default). A non-loopback bind address is refused while it is off.
+            tls: {
+                enabled: true,              // Serve HTTPS instead of plaintext HTTP
+                certPath: '',               // Optional custom certificate PEM (empty = auto-generated self-signed)
+                keyPath: ''                 // Optional custom private key PEM (empty = auto-generated)
+            },
             authentication: {
                 enabled: false,
                 apiKeys: []

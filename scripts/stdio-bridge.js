@@ -7,7 +7,12 @@
  * It acts as a bridge between stdin/stdout and the Tabby MCP SSE server.
  * 
  * Usage:
- *   node stdio-bridge.js [--port 3001] [--host localhost]
+ *   node stdio-bridge.js [--port 3001] [--host localhost] [--proto auto|http|https]
+ *
+ * --proto auto (the default) asks the server which scheme it speaks. A loopback
+ * host's self-signed certificate is accepted without verification; other hosts
+ * are verified, so trust the certificate first, e.g.
+ * NODE_EXTRA_CA_CERTS=~/.tabby-mcp/certs/cert.pem.
  * 
  * For Claude Desktop mcp.json:
  *   {
@@ -21,6 +26,7 @@
  */
 
 const http = require('http');
+const https = require('https');
 const readline = require('readline');
 
 // Configuration - match the server's loopback-only bind
@@ -32,6 +38,7 @@ function parseArgs() {
     const args = process.argv.slice(2);
     let port = DEFAULT_PORT;
     let host = DEFAULT_HOST;
+    let proto = 'auto';
 
     for (let i = 0; i < args.length; i++) {
         if (args[i] === '--port' && args[i + 1]) {
@@ -40,14 +47,28 @@ function parseArgs() {
         } else if (args[i] === '--host' && args[i + 1]) {
             host = args[i + 1];
             i++;
+        } else if (args[i] === '--proto' && args[i + 1]) {
+            proto = args[i + 1];
+            i++;
         }
     }
 
-    return { port, host };
+    return { port, host, proto };
 }
 
 const config = parseArgs();
-const baseUrl = `http://${config.host}:${config.port}`;
+// The server's scheme once it is known; with --proto auto it stays null until
+// /health answers, so an unreachable server is probed again.
+let activeProto = config.proto === 'auto' ? null : config.proto;
+const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '::1'];
+
+function currentProto() {
+    return activeProto || 'https';
+}
+
+function baseUrl() {
+    return `${currentProto()}://${config.host}:${config.port}`;
+}
 
 // Session state for SSE connection
 let sessionId = null;
@@ -67,34 +88,22 @@ function sendResponse(response) {
     process.stdout.write(json + '\n');
 }
 
-// Make HTTP request to MCP server
-function httpRequest(method, path, body = null) {
+// Options for a request over the given scheme
+function requestOptions(proto, options) {
+    const result = { ...options };
+    if (proto === 'https' && LOOPBACK_HOSTS.includes(config.host)) {
+        // The auto-generated certificate is self-signed. Only a loopback host,
+        // where the peer is this machine, is trusted without verifying it.
+        result.rejectUnauthorized = false;
+    }
+    return result;
+}
+
+// Issue one request over the given scheme and resolve with the response
+function rawRequest(proto, options, body = null) {
+    const lib = proto === 'https' ? https : http;
     return new Promise((resolve, reject) => {
-        const url = new URL(path, baseUrl);
-
-        const options = {
-            hostname: url.hostname,
-            port: url.port,
-            path: url.pathname + url.search,
-            method: method,
-            headers: {
-                'Content-Type': 'application/json',
-                'Accept': 'application/json'
-            }
-        };
-
-        const req = http.request(options, (res) => {
-            let data = '';
-            res.on('data', chunk => data += chunk);
-            res.on('end', () => {
-                try {
-                    resolve({ status: res.statusCode, data: data ? JSON.parse(data) : null });
-                } catch (e) {
-                    resolve({ status: res.statusCode, data: data });
-                }
-            });
-        });
-
+        const req = lib.request(requestOptions(proto, options), resolve);
         req.on('error', reject);
 
         if (body) {
@@ -103,6 +112,85 @@ function httpRequest(method, path, body = null) {
 
         req.end();
     });
+}
+
+// Response body as text
+function readBody(res) {
+    return new Promise((resolve, reject) => {
+        let data = '';
+        res.on('data', chunk => data += chunk);
+        res.on('end', () => resolve(data));
+        res.on('error', reject);
+        res.on('aborted', () => reject(new Error('Response aborted')));
+    });
+}
+
+// Return the scheme if the server answers /health over it. A TLS server resets
+// a plain HTTP request and the other way round, so only the right one answers.
+async function probeProto(proto) {
+    try {
+        const res = await rawRequest(proto, {
+            hostname: config.host,
+            port: config.port,
+            path: '/health',
+            method: 'GET',
+            timeout: 2000
+        });
+        await readBody(res);
+        return proto;
+    } catch {
+        return null;
+    }
+}
+
+// Forget a detected scheme once the connection ends: the server may come back
+// with HTTPS switched on or off.
+function forgetProto() {
+    if (config.proto === 'auto') {
+        activeProto = null;
+    }
+}
+
+// Scheme the server speaks. With --proto auto, https is tried before http and
+// the answer is kept only while the connection is up.
+async function detectProto() {
+    if (activeProto) {
+        return activeProto;
+    }
+    for (const proto of ['https', 'http']) {
+        const found = await probeProto(proto);
+        if (found) {
+            activeProto = found;
+            log(`Detected ${found} transport`);
+            return found;
+        }
+    }
+    // Unknown: assume https for this attempt and probe again next time.
+    return currentProto();
+}
+
+// Make HTTP(S) request to MCP server
+async function httpRequest(method, path, body = null) {
+    const proto = await detectProto();
+    const url = new URL(path, `http://${config.host}:${config.port}`);
+
+    const res = await rawRequest(proto, {
+        hostname: url.hostname,
+        port: url.port,
+        path: url.pathname + url.search,
+        method: method,
+        headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json'
+        }
+    }, body);
+
+    const data = await readBody(res);
+    try {
+        return { status: res.statusCode, data: data ? JSON.parse(data) : null };
+    } catch (e) {
+        return { status: res.statusCode, data: data };
+    }
 }
 
 // Connect to SSE endpoint and handle events. Concurrent callers share one attempt.
@@ -114,17 +202,19 @@ function connectSSE() {
         return connectingPromise;
     }
 
-    connectingPromise = new Promise((resolve, reject) => {
-        const url = new URL('/sse', baseUrl);
+    connectingPromise = detectProto().then(() => new Promise((resolve, reject) => {
+        const url = new URL('/sse', baseUrl());
         let settled = false;
         let sessionTimeout;
 
         log(`Connecting to SSE: ${url.href}`);
 
-        const req = http.get(url.href, (res) => {
+        const lib = currentProto() === 'https' ? https : http;
+        const req = lib.get(url.href, requestOptions(currentProto(), {}), (res) => {
             if (res.statusCode !== 200) {
                 res.resume();
                 settled = true;
+                forgetProto();
                 reject(new Error(`SSE connection failed: ${res.statusCode}`));
                 return;
             }
@@ -179,6 +269,7 @@ function connectSSE() {
 
             res.on('close', () => {
                 clearTimeout(sessionTimeout);
+                forgetProto();
                 sseConnection = null;
                 sessionId = null;
                 log('SSE connection closed');
@@ -194,12 +285,13 @@ function connectSSE() {
 
         req.on('error', (error) => {
             clearTimeout(sessionTimeout);
+            forgetProto();
             if (!settled) {
                 settled = true;
                 reject(error);
             }
         });
-    }).finally(() => {
+    })).finally(() => {
         connectingPromise = null;
     });
 
@@ -259,7 +351,7 @@ async function handleRequest(request) {
 
 // Main entry point
 async function main() {
-    log(`Starting STDIO bridge for Tabby MCP at ${baseUrl}`);
+    log(`Starting STDIO bridge for Tabby MCP at ${baseUrl()}`);
 
     // Check if server is running
     try {
@@ -270,7 +362,7 @@ async function main() {
             log('MCP server is running');
         }
     } catch (error) {
-        log(`Warning: Cannot connect to MCP server at ${baseUrl}`);
+        log(`Warning: Cannot connect to MCP server at ${baseUrl()}`);
         log('Make sure Tabby is running and MCP server is started.');
     }
 

@@ -89,9 +89,13 @@
 
 API key 鉴权在 `127.0.0.1` 上可选，在 `0.0.0.0` 或其他非回环监听地址上强制开启。Key 创建后只显示一次，服务端只保存 SHA-256 哈希。客户端使用 `Authorization: Bearer <key>` 连接。
 
+此 TLS 构建版（`1.9.0-rc.1-tls`）在此基础上默认用 **HTTPS** 传输：首次启动自动生成自签名证书，MCP 流量（包括 API key）不再以明文经过网络。非回环监听地址必须启用 HTTPS。客户端配置见下文「远程访问」一节。
+
 ---
 
 ## 📦 安装
+
+> **TLS 构建版（`1.9.0-rc.1-tls`）没有发布到 npm。** 方法一和方法二装到的是不带 HTTPS 的上游版本，请用方法三从源码构建。
 
 ### 方法一：Tabby 插件管理器（最简单）
 
@@ -173,6 +177,8 @@ npm run build
 
 ## 🔌 连接 AI 客户端
 
+> **⚠️ TLS 构建版默认启用 HTTPS。** 本机客户端把 `http://127.0.0.1:3001/mcp` 改成 `https://127.0.0.1:3001/mcp`，并信任自动生成的自签名证书：`export NODE_EXTRA_CA_CERTS=~/.tabby-mcp/certs/cert.pem`。关闭 HTTPS（*设置 → MCP → HTTPS (TLS)*）后恢复明文 HTTP，但服务器只允许监听 `127.0.0.1`。
+
 ### Cursor / Windsurf / Cline (Streamable HTTP)
 
 添加到 `~/.cursor/mcp.json`：
@@ -182,20 +188,75 @@ npm run build
   "mcpServers": {
     "Tabby MCP": {
       "type": "streamable_http",
-      "url": "http://127.0.0.1:3001/mcp"
+      "url": "https://127.0.0.1:3001/mcp"
     }
   }
 }
 ```
 
+### Claude Code
+
+```bash
+export NODE_EXTRA_CA_CERTS=~/.tabby-mcp/certs/cert.pem
+claude mcp add --scope user --transport http tabby https://127.0.0.1:3001/mcp
+```
+
+要求 API key 时在末尾加上 `-H "Authorization: Bearer <key>"`。
+
 ### 其他客户端
 
-| 端点 | URL | 协议版本 |
+| 端点 | URL（默认） | 协议版本 |
 |------|-----|----------|
-| Streamable HTTP | `http://127.0.0.1:3001/mcp` | 2025-03-26 (推荐) |
-| Legacy SSE | `http://127.0.0.1:3001/sse` | 2024-11-05 |
-| 健康检查 | `http://127.0.0.1:3001/health` | - |
-| 服务器信息 | `http://127.0.0.1:3001/info` | - |
+| Streamable HTTP | `https://127.0.0.1:3001/mcp` | 2025-03-26 (推荐) |
+| Legacy SSE | `https://127.0.0.1:3001/sse` | 2024-11-05 |
+| 健康检查 | `https://127.0.0.1:3001/health` | - |
+| 服务器信息 | `https://127.0.0.1:3001/info` | - |
+
+STDIO 桥接脚本（Claude Desktop / VS Code）会自动探测 HTTP / HTTPS（可用 `--proto auto|http|https` 覆盖）。
+
+---
+
+## 🔒 远程访问（HTTPS + API key）
+
+API key 鉴权对非回环监听地址强制开启；TLS 构建版进一步要求这些地址同时启用 HTTPS。否则 API key 和 JSON-RPC 载荷（包括 `exec_command` 的命令）会以明文经过内网，可被旁路读取，合法命令甚至会触发 IDS 的“命令注入”误报。
+
+**工作机制**
+
+- **证书**：首次启动自动生成自签名证书，存放于 `~/.tabby-mcp/certs/`（有效期 825 天；SAN 覆盖 `localhost`、主机名及所有非内建网卡地址）。要改用公司 CA 签发的证书，在 *设置 → MCP → HTTPS (TLS)* 填写 *证书路径* / *私钥路径*，两个都填或都留空。证书不可用时服务器拒绝启动，不会退回明文。本机地址变化后点「重新生成证书」，并把新证书重新分发给其他机器。
+- **API key**：在 *设置 → MCP → API key 鉴权* 中创建。监听 `0.0.0.0` 或指定 IP 时，本机和远程请求都必须携带 key。
+- **监听地址**：HTTPS 关闭时，服务器拒绝绑定非回环地址（`0.0.0.0` 或指定 IP）。请先确认 HTTPS 已开启。
+
+**客户端配置（远程机器）**
+
+```bash
+# 1. 信任自签名证书（从 Tabby 主机复制 ~/.tabby-mcp/certs/cert.pem）
+export NODE_EXTRA_CA_CERTS=/path/to/cert.pem
+
+# 2. 用设置页中创建的 API key 注册
+claude mcp add --scope user --transport http tabby https://192.168.1.10:3001/mcp \
+  -H "Authorization: Bearer <key>"
+```
+
+JSON 风格客户端配置：
+
+```json
+{
+  "mcpServers": {
+    "tabby": {
+      "type": "streamable_http",
+      "url": "https://192.168.1.10:3001/mcp",
+      "headers": { "Authorization": "Bearer <key>" }
+    }
+  }
+}
+```
+
+> URL 请使用 IP 地址。Host 和 Origin 校验与上游一致，仍然拒绝域名（`localhost` 除外），`https://<主机名>:3001` 会返回 403。
+
+**从本 fork 的 1.7.0 升级**
+
+- 旧的单一访问令牌会在服务器首次启动时自动转换成一个普通 API key（名为 “Imported token (fork 1.7.0)”），已配置该令牌的客户端无需改动；配置里的 `mcp.auth` 明文令牌随之删除。
+- 本机访问不再默认免鉴权：只要监听 `0.0.0.0` 或指定 IP，本机请求也要带 key。
 
 ---
 
@@ -284,6 +345,7 @@ npm run build
 |------|------|--------|
 | 端口 | MCP 服务器端口 | 3001 |
 | 监听地址 | 绑定地址。`0.0.0.0` 监听所有网卡，供 WSL 使用；域名仍然会被拒绝 | 127.0.0.1 |
+| HTTPS (TLS) | 加密 MCP 流量，自动生成自签名证书。非回环监听地址必须开启 | true |
 | API key 鉴权 | 要求 `Authorization: Bearer <key>`。非回环监听地址始终开启 | false |
 | 启动时运行 | 自动启动服务器 | true |
 | 结对编程模式 | 确认命令、原始输入和敏感 SFTP 操作 | true |
@@ -382,6 +444,17 @@ npm run build
 ---
 
 ## 📝 更新日志
+
+### 1.9.0-rc.1-tls (2026-11-26) — 预发布（fork，基于 v1.9.0-rc.1）
+
+> 在上游 v1.9.0-rc.1 之上加入 HTTPS 传输，包含 v1.9.0-rc.1 及之前的全部变更。
+
+- **新增 HTTPS (TLS) 传输**：默认开启。首次启动自动生成自签名证书（`~/.tabby-mcp/certs`，有效期 825 天，SAN 覆盖本机地址），也可指定自己的证书和私钥。证书不可用时服务器拒绝启动，不会退回明文。
+- **非回环监听必须启用 HTTPS**：监听 `0.0.0.0` 或指定 IP 而 HTTPS 关闭时，服务器拒绝启动（`INSECURE_BIND_REFUSED`）。
+- 旧实例端口交接会依次尝试 HTTPS 和 HTTP，上一实例在切换 HTTPS 设置之前启动时也能完成交接。
+- STDIO 桥接脚本自动探测 HTTP / HTTPS（`--proto auto|http|https`），服务器换协议重启后自动跟随；只在回环地址上跳过证书校验，其他主机照常校验。
+- 从本 fork 的 1.7.0 升级时，旧的明文访问令牌自动转换成 API key。
+- 设置 → MCP 新增 HTTPS (TLS)：开关、证书/私钥路径、证书到期时间、重新生成证书。连接信息和复制的客户端配置跟随实际协议。
 
 ### v1.9.0-rc.1 (2026-11-25) — 预发布
 
